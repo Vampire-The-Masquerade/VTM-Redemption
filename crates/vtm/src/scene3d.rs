@@ -872,9 +872,8 @@ pub struct SceneFrame {
     /// The frame draws the world; `false` in mode *covered*, where
     /// only the head views (step 8) and the UI are drawn over the back buffer as the last world frame left it.
     pub world: bool,
-    /// The world view's colour buffer is cleared with its depth buffer (§2 step 2: the sky switched off, `detailFlags`
-    /// value 8) with this render clear colour: rev 26, the fog colour of the scene in force at the last scene
-    /// begin, each channel rounded to the nearest of 0 … 255. `None`: no colour clear.
+    /// The rounded scene fog colour when the world view clears colour along with depth.
+    /// The fast path always clears both. The exact path clears colour only with the sky off.
     pub clear_colour: Option<[u8; 3]>,
     /// The `detailFlags` of the render settings in force in this frame: values 1
     /// ("vertex" lighting) and 256 (no styled lights) act on the passes of the world groups.
@@ -2603,10 +2602,8 @@ pub struct Effects {
     pub advanced: Option<usize>,
     /// The options box "3d ui heads" is on (`detailFlags` bit 512 clear): the head views draw the head models.
     pub heads_3d: bool,
-    /// The fast path draws the frame: the shadow silhouettes are left to the
-    /// GPU (their triangle lists, [`reuse::ShadowImage::gpu`]) instead of drawn on the CPU. Off (the exact path) as
-    /// before.
-    pub gpu_silhouettes: bool,
+    /// The fast path draws shadow silhouettes on the GPU and clears the world background every frame.
+    pub fast_path: bool,
     /// The world camera's full-detail mark: while it is set every model
     /// the world camera draws is at full detail (d = 1, clamped, the reference depth kept).
     pub full_detail: bool,
@@ -2624,10 +2621,18 @@ impl Default for Effects {
             max_decals: 500,
             advanced: None,
             heads_3d: true,
-            gpu_silhouettes: false,
+            fast_path: false,
             full_detail: false,
             ray_tracing: render::device::RayTracing::OFF,
         }
+    }
+}
+
+impl Effects {
+    fn world_clear_colour(&self, no_sky: bool, fog_colour: [f32; 3]) -> Option<[u8; 3]> {
+        // Sky windows and clipped geometry can leave pixels untouched. Clear them before
+        // particles blend over the previous frame. Keep the original clear rule for exact runs.
+        (self.fast_path || no_sky).then(|| fog_colour.map(|c| c.round().clamp(0.0, 255.0) as u8))
     }
 }
 
@@ -3026,8 +3031,7 @@ fn build_world_frame(
         )
         .is_some()
     });
-    // `render settings` §2 (`detailFlags` value 8, the console's `sky`): no sky; the colour buffer of the
-    // world view is cleared with the depth buffer instead.
+    // `render settings` §2 (`detailFlags` value 8, the console's `sky`): no sky.
     let no_sky = run.scene.detail_flags & DETAIL_NO_SKY != 0;
     if sky && !no_sky {
         sky_draws(install, run, f64v(eye), &mut arena, sc, &mut draws);
@@ -3044,7 +3048,7 @@ fn build_world_frame(
         .then(|| run.controlled())
         .flatten();
     // Performance phase 2a: the silhouettes kept from the last build are this location's.
-    sc.shadow.cache.begin(location, effects.gpu_silhouettes);
+    sc.shadow.cache.begin(location, effects.fast_path);
     let mut shadow_cast = false;
     for &ti in &in_view {
         // `world` rev 22 §8: a thing the viewer cannot see is not drawn (model, shadows, attachments).
@@ -3776,14 +3780,7 @@ fn build_world_frame(
         overlays: run.camera.draw_overlays(values.value(1)),
         world: true,
         detail_flags: run.scene.detail_flags,
-        // Rev 26 §2 step 2: the render clear colour is the fog colour of the scene settings set at the last
-        // scene begin (`run.world.settings`), rounded per channel.
-        clear_colour: no_sky.then(|| {
-            run.world
-                .settings
-                .fog_colour
-                .map(|c| c.round().clamp(0.0, 255.0) as u8)
-        }),
+        clear_colour: effects.world_clear_colour(no_sky, run.world.settings.fog_colour),
         arena_built: arena.mark(),
         arena,
         location_world,
@@ -6405,4 +6402,24 @@ fn min_depth(
             .fold(f64::INFINITY, f64::min)
         })
         .unwrap_or(f64::INFINITY)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gameplay_clears_uncovered_pixels_even_with_sky_enabled() {
+        let exact = Effects::default();
+        let gameplay = Effects {
+            fast_path: true,
+            ..exact
+        };
+        let fog = [17.6, 32.0, 68.2];
+        let background = Some([18, 32, 68]);
+        assert_eq!(gameplay.world_clear_colour(false, fog), background);
+        assert_eq!(gameplay.world_clear_colour(true, fog), background);
+        assert_eq!(exact.world_clear_colour(false, fog), None);
+        assert_eq!(exact.world_clear_colour(true, fog), background);
+    }
 }

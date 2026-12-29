@@ -1354,7 +1354,7 @@ impl WorldGame {
                         max_decals,
                         advanced,
                         heads_3d: self.ui_heads_3d,
-                        gpu_silhouettes: self.fast_path,
+                        fast_path: self.fast_path,
                         full_detail,
                         // `raytracing` §7: the step the presenter draws this frame with (Off on the
                         // exact path, where ray tracing never acts).

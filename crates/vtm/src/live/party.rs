@@ -858,6 +858,10 @@ impl PartyHost for PartyPort {
             }
         });
         h.st().sys.misc.current = p;
+        // An open shop trades with the new controlled character.
+        if let Some(r) = h.rpg() {
+            r.items.controlled_changed();
+        }
         // `natives misc` rev 6 §3: `SetCurrentPlayer`, TAB, the F-keys and the portraits flash the new controlled
         // character's white selection shell.
         h.selection_shell(p);
