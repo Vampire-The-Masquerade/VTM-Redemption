@@ -138,6 +138,21 @@ impl<D: ItemData, H: ItemHost> ItemWorld<D, H> {
         if !self.trade_open() || !self.host.is_player_character(actor) {
             return;
         }
+        self.serve_controlled();
+    }
+
+    /// The controlled character changed: while a shop is open the new one becomes its customer, a pending sale of the
+    /// former customer's item is dropped and the list is built with the new customer's prices.
+    pub fn controlled_changed(&self) {
+        let customer = self.host.controlled();
+        if customer == 0 || self.trade().is_none_or(|t| t.customer == customer) {
+            return;
+        }
+        self.serve_controlled();
+    }
+
+    /// The controlled character becomes the customer of the open shop and the list is built.
+    fn serve_controlled(&self) {
         let customer = self.host.controlled();
         self.with(|s| {
             if let Some(t) = s.trade.as_mut() {
@@ -426,5 +441,228 @@ impl<D: ItemData, H: ItemHost> ItemWorld<D, H> {
         {
             self.host.buysell_ended(owner, true);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell as Mut;
+    use std::collections::HashMap;
+
+    use crate::services::codex::ShopRequest;
+    use vtm_formats::ent::effects::Effect;
+    use vtm_formats::ent::stores::{Offer, StockEntry, Store};
+    use vtm_formats::ent::treasure::Treasure;
+
+    use super::super::data::{ItemEffect, ItemTemplate, Loc};
+    use super::super::host::{Foley, Reach, WorldPlace};
+    use super::super::world::stat;
+    use super::*;
+
+    const KEEPER: Guid = 1;
+    const FIRST: Guid = 10;
+    const SECOND: Guid = 11;
+    const FIRST_ITEM: Guid = 20;
+    const SECOND_ITEM: Guid = 21;
+
+    fn template(name: &[u8]) -> ItemTemplate {
+        ItemTemplate {
+            name: name.to_vec(),
+            thing_type: Some(1),
+            size: Some((1, 1)),
+            amount: 1,
+            value: 100,
+            ..Default::default()
+        }
+    }
+
+    #[derive(Default)]
+    struct Data {
+        treasure: Treasure,
+    }
+
+    impl ItemData for Data {
+        fn item_template(&self, name: &[u8]) -> Option<ItemTemplate> {
+            Some(template(name))
+        }
+        fn treasure(&self) -> &Treasure {
+            &self.treasure
+        }
+        fn effect(&self, _: &[u8]) -> Option<&Effect> {
+            None
+        }
+    }
+
+    struct Host {
+        controlled: Mut<Guid>,
+        next: Mut<Guid>,
+        manipulation: HashMap<Guid, f32>,
+    }
+
+    impl ItemHost for Host {
+        fn spawn_item(&self, _: &[u8]) -> Option<Guid> {
+            self.next.set(self.next.get() + 1);
+            Some(self.next.get())
+        }
+        fn put_in_world(&self, _: Guid, _: Guid, _: WorldPlace) -> bool {
+            true
+        }
+        fn take_from_world(&self, _: Guid) {}
+        fn delete_thing(&self, _: Guid) {}
+        fn destroy_thing(&self, _: Guid) {}
+        fn remove_thing(&self, _: Guid) {}
+        fn thing_exists(&self, _: Guid) -> bool {
+            true
+        }
+        fn thing_template(&self, _: Guid) -> Option<Vec<u8>> {
+            None
+        }
+        fn loose_in_world_of(&self, _: Guid, _: Guid) -> bool {
+            true
+        }
+        fn pickup_action(&self, _: Guid, _: Guid, _: i32) -> Reach {
+            Reach::Now
+        }
+        fn stat(&self, actor: Guid, s: i32) -> f32 {
+            if s == stat::MANIPULATION {
+                self.manipulation[&actor]
+            } else {
+                0.0
+            }
+        }
+        fn health(&self, _: Guid) -> f32 {
+            100.0
+        }
+        fn actor_kind(&self, _: Guid) -> i32 {
+            0
+        }
+        fn is_player_character(&self, _: Guid) -> bool {
+            true
+        }
+        fn controlled(&self) -> Guid {
+            self.controlled.get()
+        }
+        fn item_foley(&self, _: Guid, _: Foley, _: Guid) {}
+        fn thing_foley(&self, _: Guid, _: Foley) {}
+        fn actor_voice(&self, _: Guid, _: &str) {}
+        fn negative(&self) {}
+        fn log_message(&self, _: &[u8]) {}
+        fn text(&self, key: &[u8]) -> Vec<u8> {
+            key.to_vec()
+        }
+        fn inventory_pane_open(&self) -> bool {
+            true
+        }
+        fn worn_changed(&self, _: Guid, _: Guid, _: Loc, _: bool) {}
+        fn start_item_effects(&self, _: Guid, _: Guid, _: &[ItemEffect], _: bool) {}
+        fn end_item_effects(&self, _: Guid, _: Guid) {}
+        fn weapon_override(&self, _: Guid, _: Option<Guid>, _: bool, _: bool) {}
+        fn show_note(&self, _: Guid, _: &[u8]) -> bool {
+            true
+        }
+        fn buysell_ended(&self, _: InstanceId, _: bool) {}
+        fn store_file(&self, _: &[u8]) -> Option<Store> {
+            let entry = |name: &[u8]| StockEntry {
+                offer: Offer::Direct(name.to_vec()),
+                copies: 0,
+            };
+            Some(Store {
+                entries: vec![entry(b"sword"), entry(b"shield")],
+                ..Default::default()
+            })
+        }
+        fn local_ms_in_hour(&self) -> u32 {
+            0
+        }
+        fn open_trade_screen(&self) {}
+        fn close_trade_screen(&self) {}
+    }
+
+    /// An open shop with the first character as its customer; each character carries one item.
+    fn open_shop() -> ItemWorld<Data, Host> {
+        let w = ItemWorld::new(
+            Data::default(),
+            Host {
+                controlled: Mut::new(FIRST),
+                next: Mut::new(100),
+                manipulation: HashMap::from([(FIRST, 0.0), (SECOND, 80.0)]),
+            },
+        );
+        for (owner, item) in [(FIRST, FIRST_ITEM), (SECOND, SECOND_ITEM)] {
+            w.register_item(item, template(b"ring"));
+            assert!(w.give_to_grid(owner, item, Loc::Pack));
+        }
+        w.set_money(10_000);
+        assert!(w.add_shop(&ShopRequest {
+            owner: 0,
+            file: b"smith.txt".to_vec(),
+            keeper: KEEPER,
+            title_key: Vec::new(),
+            flags: 0,
+            buy_rate: 1.0,
+            sell_rate: 0.5,
+            buy_mask: 0,
+        }));
+        assert!(w.open_trade(0, KEEPER, 0));
+        w
+    }
+
+    fn switch(w: &ItemWorld<Data, Host>, to: Guid) {
+        w.host.controlled.set(to);
+        w.controlled_changed();
+    }
+
+    #[test]
+    fn each_character_can_sell_after_a_switch() {
+        let w = open_shop();
+        switch(&w, SECOND);
+        assert_eq!(w.shop(KEEPER).unwrap().customer, Some(SECOND));
+        assert!(w.pane_pick(SECOND, SECOND_ITEM));
+        assert!(w.trade_sell().is_some());
+        assert!(!w.is_item(SECOND_ITEM));
+        switch(&w, FIRST);
+        assert!(w.pane_pick(FIRST, FIRST_ITEM));
+        assert!(w.trade_sell().is_some());
+        assert!(!w.is_item(FIRST_ITEM));
+    }
+
+    #[test]
+    fn a_purchase_after_a_switch_uses_the_new_customer() {
+        let w = open_shop();
+        let before = w.trade().unwrap().value;
+        switch(&w, SECOND);
+        let t = w.trade().unwrap();
+        assert_ne!(t.value, before, "the price follows the new manipulation");
+        assert_eq!(
+            t.value.map(|v| v.0),
+            w.offer_price(KEEPER, 0, SECOND),
+            "the shown price is the new customer's"
+        );
+        assert!(w.trade_buy());
+        assert_eq!(w.inventory(FIRST).len(), 1);
+        assert_eq!(w.inventory(SECOND).len(), 2);
+    }
+
+    #[test]
+    fn a_switch_drops_the_pending_sale() {
+        let w = open_shop();
+        assert!(w.pane_pick(FIRST, FIRST_ITEM));
+        switch(&w, SECOND);
+        assert!(!w.trade().unwrap().sell_enabled);
+        assert_eq!(w.trade_sell(), None);
+        assert!(w.is_item(FIRST_ITEM));
+    }
+
+    #[test]
+    fn selecting_the_same_character_keeps_the_selection() {
+        let w = open_shop();
+        assert!(w.trade_click_line(1));
+        let before = w.trade();
+        switch(&w, FIRST);
+        assert_eq!(w.trade(), before);
+        w.trade_close();
+        switch(&w, SECOND);
+        assert!(!w.trade_open());
+        assert_eq!(w.shop(KEEPER).unwrap().customer, None);
     }
 }
